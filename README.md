@@ -444,6 +444,65 @@ docker compose up -d wallabag
 
 Now you can login and test!
 
+## Improving Search Query Speed
+
+We're using an unsupported database, so we have to manually work with indexes if we want to improve search.
+
+This is how Wallabag executes search queries:
+
+```sql
+WHERE w0_.user_id = $1
+  AND w0_.is_archived = FALSE
+  AND (
+    LOWER(w0_.content) LIKE LOWER($2)
+    OR LOWER(w0_.title) LIKE LOWER($3)
+    OR LOWER(w0_.url) LIKE LOWER($4)
+  )
+```
+
+This is slow when you have a decent amount of data and needs a custom fix for a few reasons:
+
+1. Normally, we'd add an index of some kind. Under the hood, Wallabag uses a leading wildcard (`%term%` instead of just `term%`) which is more accurate, but this basically renders b tree indices useless.
+1. We need a solution for all 3 columns (title, url, and content), otherwise it'll do a full table scan. With compressed data, this is slow.
+1. Wallabag uses a statement like this `LOWER(column) LIKE LOWER('%term%')`. For postgres, we'd have to build whatever solution on the `lower(term)` column, otherwise the `lower` transform also forces a full table scan. I guess Wallabag could use `ILIKE` but idk if that'd work fine as-is on postgres off the top of my head, and since they don't support postgres officially anyway, may as well do it ourselves.
+1. Content stores html of various kinds. Yes it's stripped, but it's still a lot more on top of plain text. On ~9000 articles of fairly moderate sizes (db size ~400MB), I was getting upwards of 55s per search. Brutal.
+
+We can build a solution by combining a few things. We can leverage a postgres plugin - `pg_trgm` - which essentially creates 3-character chunks of text, and uses a GIN index to make lookup of the original content much faster. This is basically a superpower for postgres, although I'm sure it's not the only db that has it available. Also, we can build the indices we need on the `lower` versions of the original fields.
+
+You can runs these sql commands:
+
+```sql
+-- 1. (you need superuser privileges to create the plugin)
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+ 
+-- 2. build the  GIN trigram indices matching on lower versions of the necessary fields
+CREATE INDEX CONCURRENTLY idx_wallabag_entry_lower_title_trgm
+ON wallabag_entry USING gin (LOWER(title) gin_trgm_ops);
+ 
+CREATE INDEX CONCURRENTLY idx_wallabag_entry_lower_url_trgm
+ON wallabag_entry USING gin (LOWER(url) gin_trgm_ops);
+ 
+CREATE INDEX CONCURRENTLY idx_wallabag_entry_lower_content_trgm
+ON wallabag_entry USING gin (LOWER(content) gin_trgm_ops);
+ 
+-- 3. update table stats, so postgres uses the new indices without needing a reload or anything
+ANALYZE wallabag_entry;
+```
+
+That's basically it.
+
+If you're running this in Docker, or you need to know how to enter the commands manually:
+
+```bash
+docker exec -it <postgres_container_name> psql -U <db_user> -d <wallabag_db>
+```
+
+A few caveats to keep in mind:
+1. Trigram-based indices means that 1- or 2-character search terms fall back on sequential scans, so avoid searching on those or be prepared for a long-running query.
+1. Common words (the, test, are, was, etc.) will end up matching thousands of rows since they're likely in all of them. You'll probably want to avoid searching with those, too.
+
+
+
 ## License
 
 You can check the [License](LICENSE) for specifics, but this is basically an MIT License for all people.
